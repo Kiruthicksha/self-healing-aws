@@ -1,0 +1,130 @@
+
+AWSTemplateFormatVersion: '2010-09-09'
+
+Description: Self Healing Ubuntu EC2 Infrastructure
+
+Parameters:
+  InstanceId:
+    Type: String
+    Description: Existing Ubuntu EC2 Instance ID
+
+Resources:
+
+  RecoveryRole:
+    Type: AWS::IAM::Role
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: lambda.amazonaws.com
+            Action: sts:AssumeRole
+
+      Policies:
+        - PolicyName: EC2RecoveryPolicy
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Effect: Allow
+                Action:
+                  - ec2:RebootInstances
+                Resource: !Sub
+                  - arn:${AWS::Partition}:ec2:${AWS::Region}:${AWS::AccountId}:instance/${ID}
+                  - ID: !Ref InstanceId
+
+              - Effect: Allow
+                Action:
+                  - logs:CreateLogGroup
+                  - logs:CreateLogStream
+                  - logs:PutLogEvents
+                Resource: '*'
+
+  RecoveryLambda:
+    Type: AWS::Lambda::Function
+    Properties:
+      FunctionName: Ubuntu-Auto-Recovery
+      Runtime: python3.12
+      Handler: index.lambda_handler
+      Role: !GetAtt RecoveryRole.Arn
+      Timeout: 30
+
+      Environment:
+        Variables:
+          INSTANCE_ID: !Ref InstanceId
+
+      Code:
+        ZipFile: |
+          import boto3
+          import os
+
+          ec2 = boto3.client('ec2')
+
+          def lambda_handler(event, context):
+              instance_id = os.environ['INSTANCE_ID']
+
+              print("Incident detected:", instance_id)
+
+              ec2.reboot_instances(
+                  InstanceIds=[instance_id]
+              )
+
+              return {
+                  "status": "Recovery initiated",
+                  "instance": instance_id
+              }
+
+  InstanceHealthAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: !Sub "${AWS::StackName}-Instance-Health"
+      AlarmDescription: Detect Ubuntu EC2 instance status failure
+      Namespace: AWS/EC2
+      MetricName: StatusCheckFailed_Instance
+      Dimensions:
+        - Name: InstanceId
+          Value: !Ref InstanceId
+      Statistic: Maximum
+      Period: 60
+      EvaluationPeriods: 2
+      Threshold: 1
+      ComparisonOperator: GreaterThanOrEqualToThreshold
+      TreatMissingData: notBreaching
+
+  RecoveryRule:
+    Type: AWS::Events::Rule
+    Properties:
+      Description: Trigger recovery when EC2 health alarm fires
+      State: ENABLED
+      EventPattern:
+        source:
+          - aws.cloudwatch
+        detail-type:
+          - CloudWatch Alarm State Change
+        detail:
+          alarmName:
+            - !Sub "${AWS::StackName}-Instance-Health"
+          state:
+            value:
+              - ALARM
+      Targets:
+        - Arn: !GetAtt RecoveryLambda.Arn
+          Id: RecoveryLambdaTarget
+
+  AllowEventBridgeInvoke:
+    Type: AWS::Lambda::Permission
+    Properties:
+      Action: lambda:InvokeFunction
+      FunctionName: !Ref RecoveryLambda
+      Principal: events.amazonaws.com
+      SourceArn: !GetAtt RecoveryRule.Arn
+
+Outputs:
+  LambdaFunction:
+    Value: !Ref RecoveryLambda
+
+  AlarmName:
+    Value: !Ref InstanceHealthAlarm
+
+  EventRule:
+    Value: !Ref RecoveryRule
